@@ -7,6 +7,7 @@
 //   POST /api/phone/code      (device auth)                 -> {code, expiresIn}     a new code, the old one stops working
 //   GET  /api/phone/inbox     (device auth)                 -> {items}               and removes them
 //   POST /api/phone/send      (device auth) {chat?, text, buttons?, edit?} -> {messages: [{chat, id}]}
+//                             or {chat?, photo (base64 JPEG), caption?}  a screenshot
 //   POST /api/phone/unlink    (device auth) {chat?}         -> {chats}               all chats when none is given
 //   POST /api/phone/telegram  Telegram webhook (X-Telegram-Bot-Api-Secret-Token)
 //
@@ -39,10 +40,11 @@ async function paid(device) {
 
 async function telegram(method, body) {
   const api = process.env.TELEGRAM_API || "https://api.telegram.org"; // overridable for local testing
+  const form = body instanceof FormData;
   const res = await fetch(`${api}/bot${process.env.TELEGRAM_BOT_TOKEN}/${method}`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
+    headers: form ? {} : { "content-type": "application/json" },
+    body: form ? body : JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
   if (!data.ok) throw new Error(`Telegram ${method}: ${data.description || res.status}`);
@@ -109,9 +111,13 @@ async function inbox(device) {
 }
 
 async function send(req, device) {
-  const { chat, text, buttons, edit } = await req.json().catch(() => ({}));
-  if (typeof text !== "string" || !text.trim()) return json({ error: "Bad request." }, 400);
+  const { chat, text, buttons, edit, photo, caption } = await req.json().catch(() => ({}));
   const chats = chat == null ? device.chats.map((c) => c.id) : device.chats.some((c) => c.id === chat) ? [chat] : [];
+  if (typeof photo === "string") {
+    if (!chats.length) return json({ error: "No linked chat." }, 404);
+    return sendPhoto(chats, Buffer.from(photo, "base64"), caption);
+  }
+  if (typeof text !== "string" || !text.trim()) return json({ error: "Bad request." }, 400);
   if (!chats.length) return json({ error: "No linked chat." }, 404);
   const body = { text: text.length > 4000 ? text.slice(0, 4000) + "…" : text, disable_web_page_preview: true };
   if (Array.isArray(buttons)) {
@@ -133,6 +139,25 @@ async function send(req, device) {
   return json({ messages });
 }
 
+async function sendPhoto(chats, jpeg, caption) {
+  // JPEG files start FF D8 FF; Telegram takes photos up to 10 MB.
+  if (jpeg.length < 3 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8 || jpeg.length > 10 * 1024 * 1024) return json({ error: "Bad photo." }, 400);
+  const messages = [];
+  for (const c of chats) {
+    const form = new FormData();
+    form.append("chat_id", String(c));
+    if (typeof caption === "string" && caption.trim()) form.append("caption", caption.slice(0, 1000));
+    form.append("photo", new Blob([jpeg], { type: "image/jpeg" }), "screenshot.jpg");
+    try {
+      const r = await telegram("sendPhoto", form);
+      messages.push({ chat: c, id: r.message_id });
+    } catch (err) {
+      console.error("phone photo:", err.message);
+    }
+  }
+  return messages.length ? json({ messages }) : json({ error: "Telegram didn't take the photo." }, 502);
+}
+
 async function unlink(req, device) {
   const { chat } = await req.json().catch(() => ({}));
   const s = store();
@@ -152,8 +177,30 @@ async function unlink(req, device) {
 const HELP =
   "I pass your messages to OptHelper on your Mac.\n\n" +
   "To link: on your Mac open OptHelper › Preferences › Phone, press Link a phone, and send me the code it shows.\n\n" +
-  "Once linked, write like you would in the launcher: ask anything, or start with @open, @search or @execute.\n" +
-  "/unlink stops this chat controlling your Mac.";
+  "Once linked, ask anything, or use a command:\n" +
+  "/open <what> opens apps, sites, files or runs shortcuts\n" +
+  "/search <what> searches the web on your Mac\n" +
+  "/execute <task> plans a task for you to approve, then does it\n" +
+  "/snapshot sends a screenshot of your Mac's screen\n" +
+  "/unlink stops this chat controlling your Mac";
+
+// The bot's command menu. Bump the version to have the next webhook call update it in Telegram.
+const COMMANDS_VERSION = 2;
+const COMMANDS = [
+  { command: "open", description: "Open apps, sites or files on your Mac" },
+  { command: "search", description: "Search the web on your Mac" },
+  { command: "execute", description: "Plan a task to approve, then run it" },
+  { command: "snapshot", description: "Screenshot of your Mac's screen" },
+  { command: "help", description: "How to link your Mac and what to send" },
+  { command: "unlink", description: "Stop this chat controlling your Mac" },
+];
+
+async function ensureCommands() {
+  const s = store();
+  if ((await s.get("meta:commands")) === String(COMMANDS_VERSION)) return;
+  await telegram("setMyCommands", { commands: COMMANDS });
+  await s.set("meta:commands", String(COMMANDS_VERSION));
+}
 
 async function linkChat(chatId, from, raw) {
   const s = store();
@@ -176,7 +223,7 @@ async function linkChat(chatId, from, raw) {
   await enqueue({ id: entry.device, ...rec }, { type: "linked", chat: chatId, name });
   await telegram("sendMessage", {
     chat_id: chatId,
-    text: `Linked to ${rec.name}. Ask anything, or start with @open, @search or @execute. OptHelper has to be running on the Mac.`,
+    text: `Linked to ${rec.name}. Ask anything, or use /open, /search, /execute or /snapshot. OptHelper has to be running on the Mac.`,
   });
   return true;
 }
@@ -208,8 +255,19 @@ async function onMessage(msg) {
   if (!(await paid(link.device))) {
     return telegram("sendMessage", { chat_id: chatId, text: "Phone control comes with OptHelper's lifetime access." });
   }
-  await enqueue({ id: link.device, ...device }, { type: "message", chat: chatId, text, messageId: msg.message_id });
-  await telegram("sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
+  // "/open github" (or "/open@bot github") is the same as "@open github" in the launcher.
+  const cmd = /^\/([a-z]+)(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(text);
+  let item = { type: "message", chat: chatId, text, messageId: msg.message_id };
+  if (cmd) {
+    const name = cmd[1].toLowerCase(), rest = (cmd[2] || "").trim();
+    if (name === "snapshot" || name === "screenshot") item = { type: "snapshot", chat: chatId };
+    else if (["open", "search", "execute"].includes(name)) {
+      if (!rest) return telegram("sendMessage", { chat_id: chatId, text: `Write what you want after it, e.g. "/${name} ${{ open: "github", search: "weather in Pune", execute: "send Sam the latest report on Slack" }[name]}".` });
+      item.text = `@${name} ${rest}`;
+    } else return telegram("sendMessage", { chat_id: chatId, text: `I don't know /${name}.\n\n${HELP}` });
+  }
+  await enqueue({ id: link.device, ...device }, item);
+  await telegram("sendChatAction", { chat_id: chatId, action: item.type === "snapshot" ? "upload_photo" : "typing" }).catch(() => {});
 }
 
 async function onButton(q) {
@@ -225,6 +283,7 @@ async function webhook(req) {
   const secret = process.env.TELEGRAM_WEBHOOK_SECRET;
   if (!secret || !safeEqual(req.headers.get("x-telegram-bot-api-secret-token") || "", secret)) return json({ error: "Forbidden." }, 403);
   const update = await req.json().catch(() => ({}));
+  await ensureCommands().catch((err) => console.error("phone commands:", err.message));
   try {
     if (update.message) await onMessage(update.message);
     else if (update.callback_query) await onButton(update.callback_query);

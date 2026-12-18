@@ -36,7 +36,7 @@ R=$(bot setWebhook -H 'content-type: application/json' \
   -d "{\"url\":\"$SITE/api/phone/telegram\",\"secret_token\":\"$SECRET\",\"allowed_updates\":[\"message\",\"callback_query\"],\"drop_pending_updates\":true}")
 ok "$R" || { echo "Couldn't set the webhook: $R" >&2; exit 1; }
 bot setMyCommands -H 'content-type: application/json' \
-  -d '{"commands":[{"command":"help","description":"How to link your Mac and what to send"},{"command":"unlink","description":"Stop this chat controlling your Mac"}]}' >/dev/null
+  -d '{"commands":[{"command":"open","description":"Open apps, sites or files on your Mac"},{"command":"search","description":"Search the web on your Mac"},{"command":"execute","description":"Plan a task to approve, then run it"},{"command":"snapshot","description":"Screenshot of your Mac'"'"'s screen"},{"command":"help","description":"How to link your Mac and what to send"},{"command":"unlink","description":"Stop this chat controlling your Mac"}]}' >/dev/null
 echo "Webhook set."
 
 # Functions only see new variables after a deploy.
